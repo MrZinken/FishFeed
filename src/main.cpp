@@ -4,8 +4,8 @@
 #include <time.h>
 
 // -------------------- WLAN --------------------
-const char* WIFI_SSID = "DEIN_WLAN";
-const char* WIFI_PASS = "DEIN_PASSWORT";
+const char* WIFI_SSID = "WG_Fit_GmbH";
+const char* WIFI_PASS = "Liebdochwenduwillst18";
 
 // -------------------- Stepper (28BYJ-48 + ULN2003) --------------------
 // Pins am ESP32 (anpassen!)
@@ -36,9 +36,17 @@ int stepDelayUs = 1200;      // Speed/Power: höher = langsamer, leiser, weniger
 static const int MAX_TIMES = 6;
 String feedTimes[MAX_TIMES] = {"08:00", "12:00", "18:00", "", "", ""};
 
-// "Nur einmal pro Tag pro Zeitpunkt"
-int lastTriggerYday = -1;
+// Pro Minute nur einmal triggern
 int lastTriggerMinute = -1;
+
+// -------------------- Tageslimit (NEU) --------------------
+// Checkbox im UI: Tageslimit aktivieren
+bool limitPerDayEnabled = false;  // true = maxFeedsPerDay gilt, false = unbegrenzt
+int  maxFeedsPerDay = 1;          // wenn aktiv: max. Fütterungen pro Tag
+
+// Laufzeit-Zähler für "heute"
+int feedsToday = 0;
+int feedsYday = -1;               // zu welchem tm_yday gehört feedsToday
 
 // -------------------- Web & Storage --------------------
 WebServer server(80);
@@ -118,11 +126,27 @@ String scheduleString() {
   return s;
 }
 
+// Tageswechsel erkennen und Zähler resetten
+void ensureDailyCounterUpToDate() {
+  struct tm tm;
+  if (!getLocalTime(&tm)) return;
+
+  if (tm.tm_yday != feedsYday) {
+    feedsYday = tm.tm_yday;
+    feedsToday = 0;
+    lastTriggerMinute = -1;
+  }
+}
+
 // -------------------- Persistenz --------------------
 void loadConfig() {
   prefs.begin("feeder", true);
   feedSteps = prefs.getInt("steps", feedSteps);
   stepDelayUs = prefs.getInt("delayus", stepDelayUs);
+
+  // Tageslimit (neu)
+  limitPerDayEnabled = prefs.getBool("lim_en", limitPerDayEnabled);
+  maxFeedsPerDay      = prefs.getInt("maxday", maxFeedsPerDay);
 
   for (int i = 0; i < MAX_TIMES; i++) {
     String key = "t" + String(i);
@@ -134,12 +158,21 @@ void loadConfig() {
   for (int i = 0; i < MAX_TIMES; i++) {
     if (feedTimes[i].length() && !validHHMM(feedTimes[i])) feedTimes[i] = "";
   }
+
+  // sane bounds
+  if (maxFeedsPerDay < 1) maxFeedsPerDay = 1;
+  if (maxFeedsPerDay > 24) maxFeedsPerDay = 24;
 }
 
 void saveConfig() {
   prefs.begin("feeder", false);
   prefs.putInt("steps", feedSteps);
   prefs.putInt("delayus", stepDelayUs);
+
+  // Tageslimit (neu)
+  prefs.putBool("lim_en", limitPerDayEnabled);
+  prefs.putInt("maxday", maxFeedsPerDay);
+
   for (int i = 0; i < MAX_TIMES; i++) {
     String key = "t" + String(i);
     prefs.putString(key.c_str(), feedTimes[i]);
@@ -149,6 +182,8 @@ void saveConfig() {
 
 // -------------------- Web Handler --------------------
 void handleRoot() {
+  ensureDailyCounterUpToDate();
+
   String page;
   page += "<!doctype html><html><head><meta charset='utf-8'>";
   page += "<meta name='viewport' content='width=device-width, initial-scale=1'>";
@@ -159,15 +194,37 @@ void handleRoot() {
   page += "<p><b>Steps pro Fütterung:</b> " + String(feedSteps) + "</p>";
   page += "<p><b>Step Delay (µs):</b> " + String(stepDelayUs) + "</p>";
 
+  // Status Tageslimit
+  page += "<p><b>Tageslimit:</b> ";
+  if (limitPerDayEnabled) {
+    page += "aktiv (" + String(feedsToday) + " / " + String(maxFeedsPerDay) + " heute)";
+  } else {
+    page += "aus (unbegrenzt)";
+  }
+  page += "</p>";
+
   page += "<h3>Konfiguration</h3>";
   page += "<form method='POST' action='/set'>";
+
   for (int i = 0; i < MAX_TIMES; i++) {
     page += "Zeit " + String(i+1) + " (HH:MM): ";
     page += "<input name='t" + String(i) + "' value='" + htmlEscape(feedTimes[i]) + "' placeholder='08:00'>";
     page += "<br><br>";
   }
+
   page += "Steps pro Fütterung: <input name='steps' type='number' value='" + String(feedSteps) + "'><br><br>";
   page += "Step Delay (µs): <input name='delayus' type='number' value='" + String(stepDelayUs) + "'><br><br>";
+
+  // Checkbox + maxFeedsPerDay
+  page += "<label>";
+  page += "<input type='checkbox' name='lim_en' ";
+  page += (limitPerDayEnabled ? "checked" : "");
+  page += "> Tageslimit aktivieren</label><br>";
+
+  page += "Max. Fütterungen/Tag: ";
+  page += "<input name='maxday' type='number' min='1' max='24' value='" + String(maxFeedsPerDay) + "'>";
+  page += "<br><br>";
+
   page += "<button type='submit'>Speichern</button>";
   page += "</form>";
 
@@ -207,13 +264,30 @@ void handleSet() {
     if (d >= 500 && d <= 8000) stepDelayUs = d;
   }
 
+  // Checkbox: ist nur vorhanden, wenn angehakt
+  limitPerDayEnabled = server.hasArg("lim_en");
+  if (server.hasArg("maxday")) {
+    int m = server.arg("maxday").toInt();
+    if (m >= 1 && m <= 24) maxFeedsPerDay = m;
+  }
+
   saveConfig();
   server.sendHeader("Location", "/");
   server.send(303);
 }
 
 void handleFeedNow() {
+  ensureDailyCounterUpToDate();
+
+  // Manuell zählt mit und respektiert das Limit
+  if (limitPerDayEnabled && feedsToday >= maxFeedsPerDay) {
+    server.send(429, "text/plain", "Tageslimit erreicht. Kein weiteres Fuettern heute.");
+    return;
+  }
+
   stepMotor(feedSteps);
+  feedsToday++;
+
   server.sendHeader("Location", "/");
   server.send(303);
 }
@@ -257,6 +331,7 @@ void setup() {
   Serial.println(WiFi.localIP());
 
   initTime();
+  ensureDailyCounterUpToDate();
 
   server.on("/", HTTP_GET, handleRoot);
   server.on("/set", HTTP_POST, handleSet);
@@ -277,21 +352,32 @@ void loop() {
   struct tm tm;
   if (!getLocalTime(&tm)) return;
 
+  // Tageswechsel -> Zähler reset
+  if (tm.tm_yday != feedsYday) {
+    feedsYday = tm.tm_yday;
+    feedsToday = 0;
+    lastTriggerMinute = -1;
+  }
+
   int nowMinute = tm.tm_hour * 60 + tm.tm_min;
 
-  // Debounce: pro Minute nur einmal checken/auslösen
-  // Außerdem: pro Tag pro Minute nur einmal füttern
-  if (tm.tm_yday != lastTriggerYday || nowMinute != lastTriggerMinute) {
-    // prüfen ob eine der Zeiten passt
-    for (int i = 0; i < MAX_TIMES; i++) {
-      if (!feedTimes[i].length()) continue;
-      if (hhmmToMinute(feedTimes[i]) == nowMinute) {
-        Serial.println("Füttere jetzt: " + feedTimes[i]);
-        stepMotor(feedSteps);
-        lastTriggerYday = tm.tm_yday;
-        lastTriggerMinute = nowMinute;
-        break;
-      }
+  // pro Minute nur einmal prüfen/triggern
+  if (nowMinute == lastTriggerMinute) return;
+
+  // Wenn Tageslimit aktiv und erreicht -> heute keine weitere Fütterung
+  if (limitPerDayEnabled && feedsToday >= maxFeedsPerDay) return;
+
+  // prüfen ob eine der Zeiten passt
+  for (int i = 0; i < MAX_TIMES; i++) {
+    if (!feedTimes[i].length()) continue;
+
+    if (hhmmToMinute(feedTimes[i]) == nowMinute) {
+      Serial.println("Füttere jetzt: " + feedTimes[i]);
+      stepMotor(feedSteps);
+
+      feedsToday++;
+      lastTriggerMinute = nowMinute;
+      break;
     }
   }
 }
